@@ -34,14 +34,44 @@ pub fn unsigned_port_type(go: &str) -> Option<String> {
 }
 
 /// The length and item type of a Go fixed-size array (`[4]int` is `(4, "int")`); `None` for a
-/// slice or any other type. The length has to be written as a number.
+/// slice or any other type. The length has to be an integer literal, read as Go reads it.
 pub fn fixed_array(go: &str) -> Option<(usize, &str)> {
     let (len, item) = go.trim().strip_prefix('[')?.split_once(']')?;
-    let len = len.trim();
-    if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
+    Some((go_int_literal(len.trim())?, item.trim()))
+}
+
+/// A Go integer literal: decimal, `0x`/`0o`/`0b`, or octal with a leading `0` (`010` is 8), with
+/// `_` between digits; `None` for anything else, a named constant included.
+fn go_int_literal(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    let (digits, radix) = if let Some(rest) = lower.strip_prefix("0x") {
+        (rest, 16)
+    } else if let Some(rest) = lower.strip_prefix("0o") {
+        (rest, 8)
+    } else if let Some(rest) = lower.strip_prefix("0b") {
+        (rest, 2)
+    } else if lower.len() > 1 && lower.starts_with('0') {
+        (&lower[1..], 8)
+    } else {
+        (lower.as_str(), 10)
+    };
+    // One `_` may follow a base prefix (`0x_FF`, `0_17`); a decimal cannot start with one.
+    let digits = match radix {
+        10 => digits,
+        _ => digits.strip_prefix('_').unwrap_or(digits),
+    };
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+    {
         return None;
     }
-    Some((len.parse().ok()?, item.trim()))
+    let digits = digits.replace('_', "");
+    if !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    usize::from_str_radix(&digits, radix).ok()
 }
 
 fn split_top(text: &str) -> Vec<String> {
@@ -455,6 +485,15 @@ func rustAnythingDecode(raw json.RawMessage, target any) error {
 
 // rustAnythingEncode marks the floats JSON cannot carry.
 func rustAnythingEncode(v any) any {
+	// A fixed-size array, item by item: rustAnythingDecode reads markers in one, so a NaN that
+	// reached the original's call must reach the port's too instead of failing json.Marshal.
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Array {
+		items := make([]any, rv.Len())
+		for i := range items {
+			items[i] = rustAnythingEncode(rv.Index(i).Interface())
+		}
+		return items
+	}
 	var f float64
 	switch x := v.(type) {
 	case float64:
@@ -2335,6 +2374,31 @@ mod tests {
         assert_eq!(fixed_array("[2][]string"), Some((2, "[]string")));
         for not_one in ["[]int", "[N]int", "[]", "int", "map[string]int", "[Int]"] {
             assert_eq!(fixed_array(not_one), None, "{not_one}");
+        }
+        // The length is a Go integer literal: `010` is octal, as Go reads it.
+        for (literal, len) in [
+            ("10", 10),
+            ("010", 8),
+            ("0_17", 15),
+            ("0o17", 15),
+            ("0x10", 16),
+            ("0X_1f", 31),
+            ("0b101", 5),
+            ("1_000", 1000),
+            ("0", 0),
+        ] {
+            assert_eq!(
+                fixed_array(&format!("[{literal}]int")),
+                Some((len, "int")),
+                "{literal}"
+            );
+        }
+        for not_a_literal in ["_1", "1_", "1__0", "08", "0x", "0b2", "1e2"] {
+            assert_eq!(
+                fixed_array(&format!("[{not_a_literal}]int")),
+                None,
+                "{not_a_literal}"
+            );
         }
         // A `[N]uint64` keeps the upper half of the range, as a `[]uint64` does.
         assert_eq!(unsigned_port_type("[2]uint64").as_deref(), Some("Vec<u64>"));

@@ -15,3 +15,17 @@ func Digest(s string) [32]byte {
 	}
 	return d
 }
+
+// Sum adds the eight bytes.
+func Sum(b [8]byte) int {
+	total := 0
+	for _, x := range b {
+		total += int(x)
+	}
+	return total
+}
+
+// Scale multiplies both values by k.
+func Scale(a [2]float64, k float64) [2]float64 {
+	return [2]float64{a[0] * k, a[1] * k}
+}

@@ -1433,13 +1433,25 @@ fn go_fixed_size_arrays_bridge_record_and_diff() {
         wrapper.contains("func Digest(raArg0 string) [32]byte {"),
         "{wrapper}"
     );
+    assert!(
+        port.contains("pub fn scale(a: Vec<f64>, k: f64) -> Result<Vec<f64>, String>"),
+        "{port}"
+    );
     if !common::have("go") {
         return;
     }
+    // A NaN inside an array argument reaches the port as it reached the original.
+    let inputs = dir.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\": \"Scale\", \"args\": [[{\"$num\": \"NaN\"}, 1.5], 2]}
+",
+    )
+    .unwrap();
     let recorded = harness::record(&RecordOptions {
         crate_dir: &dir,
         count: 30,
-        inputs: None,
+        inputs: Some(&inputs),
         module: None,
         resolve_from: None,
         node_args: &[],
@@ -1447,6 +1459,8 @@ fn go_fixed_size_arrays_bridge_record_and_diff() {
     })
     .unwrap();
     assert!(recorded.per_function["Rev"] > 10, "{recorded:?}");
+    // Items in a byte's range: one out of it would make Go refuse the whole `[8]byte`.
+    assert!(recorded.per_function["Sum"] > 10, "{recorded:?}");
     // The list one item too long is not called with four of its items: the driver refuses it.
     assert!(recorded.inapplicable > 0, "{recorded:?}");
     let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
@@ -1457,8 +1471,18 @@ fn go_fixed_size_arrays_bridge_record_and_diff() {
             assert_eq!(case["ok"].as_array().map(Vec::len), Some(4), "{line}");
         } else if case["fn"] == "Digest" {
             assert_eq!(case["ok"].as_array().map(Vec::len), Some(32), "{line}");
+        } else if case["fn"] == "Sum" {
+            let items = case["args"][0].as_array().unwrap();
+            assert_eq!(items.len(), 8, "{line}");
+            assert!(
+                items
+                    .iter()
+                    .all(|v| (0..=255).contains(&v.as_i64().unwrap())),
+                "{line}"
+            );
         }
     }
+    assert!(cases.contains(r#"{"$num":"NaN"}"#), "{cases}");
     let ported = |rev: &str| {
         port.replace("unimplemented!(\"port `Rev` from arrays/arrays.go\")", rev)
             .replace(
@@ -1466,6 +1490,14 @@ fn go_fixed_size_arrays_bridge_record_and_diff() {
                 "let mut d = [0u8; 32]; for (i, b) in s.bytes().enumerate() { d[i % 32] ^= b; \
              let j = (i * 7 + 3) % 32; d[j] = d[j].wrapping_add(b); } \
              Ok(d.iter().map(|&b| i64::from(b)).collect())",
+            )
+            .replace(
+                "unimplemented!(\"port `Sum` from arrays/arrays.go\")",
+                "Ok(b.iter().sum())",
+            )
+            .replace(
+                "unimplemented!(\"port `Scale` from arrays/arrays.go\")",
+                "Ok(a.iter().map(|x| x * k).collect())",
             )
     };
     let diff_options = DiffOptions {

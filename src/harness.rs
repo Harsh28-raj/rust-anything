@@ -2303,6 +2303,31 @@ pub fn trap_args(
     out
 }
 
+/// The values a Go integer type holds, where they are fewer than an `i64`'s (`byte` is 0..=255).
+/// `uint64` and `uint` are capped at `i64::MAX`, the largest value the generator draws.
+fn go_int_range(go: &str) -> Option<(i64, i64)> {
+    Some(match go.trim() {
+        "int8" => (i64::from(i8::MIN), i64::from(i8::MAX)),
+        "int16" => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        "int32" | "rune" => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        "uint8" | "byte" => (0, i64::from(u8::MAX)),
+        "uint16" => (0, i64::from(u16::MAX)),
+        "uint32" => (0, i64::from(u32::MAX)),
+        "uint64" | "uint" | "uintptr" => (0, i64::MAX),
+        _ => return None,
+    })
+}
+
+/// `v` itself when `range` holds it, else `v` wrapped into `range`, so a draw keeps its spread.
+fn fold_into(v: i64, (lo, hi): (i64, i64)) -> i64 {
+    if (lo..=hi).contains(&v) {
+        return v;
+    }
+    let span = i128::from(hi) - i128::from(lo) + 1;
+    let folded = i128::from(lo) + (i128::from(v) - i128::from(lo)).rem_euclid(span);
+    i64::try_from(folded).unwrap_or(lo)
+}
+
 /// The length and item type of a parameter whose native type is a Go fixed-size array (`[4]int`).
 fn fixed_array_param(p: &crate::ts::exports::Param) -> Option<(usize, &str)> {
     p.native_type
@@ -2472,14 +2497,19 @@ fn args_for(
         }
         let t = param_type(p);
         // A Go fixed-size array takes exactly its length of items; the wrong lengths are traps.
-        if let (Some((n, _)), RType::Vec(item)) = (fixed_array_param(p), &t) {
+        if let (Some((n, native_item)), RType::Vec(item)) = (fixed_array_param(p), &t) {
             let item_ts = p.ts_type.strip_suffix("[]").unwrap_or(&p.ts_type);
             let item_ts = item_ts.trim_start_matches('(').trim_end_matches(')');
+            let range = go_int_range(native_item);
             args.push(Value::Array(
                 (0..n)
                     .map(|_| {
                         if item.contains_json() {
                             shaped(&shape::parse(item_ts), types, rng, 0)
+                        } else if let (Some(range), Some(v)) = (range, value(item, rng).as_i64()) {
+                            // One item out of a `byte`'s range would make Go refuse the whole
+                            // list, and with 32 of them nearly every list would be refused.
+                            json!(fold_into(v, range))
                         } else {
                             value(item, rng)
                         }
@@ -3860,6 +3890,43 @@ mod tests {
         );
         assert!(lengths.iter().all(|&n| n == 4 || n == 5), "{lengths:?}");
         assert!(traps.iter().any(|args| args[0][0] == i64::MAX));
+    }
+
+    #[test]
+    fn a_go_fixed_size_array_of_bytes_gets_items_a_byte_holds() {
+        let f = crate::ts::exports::ExportedFn {
+            name: "Sum".into(),
+            params: vec![crate::ts::exports::Param {
+                name: "b".into(),
+                ts_type: "int[]".into(),
+                native_type: Some("[32]byte".into()),
+                ..Default::default()
+            }],
+            returns: "int".into(),
+            ..Default::default()
+        };
+        let cases = super::generate(&f, 50, &[]);
+        assert!(cases.len() >= 40, "{}", cases.len());
+        let items: Vec<i64> = cases
+            .iter()
+            .flat_map(|case| case[0].as_array().unwrap().clone())
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        assert_eq!(items.len(), cases.len() * 32);
+        assert!(items.iter().all(|n| (0..=255).contains(n)), "{items:?}");
+        // Spread over the range, not pinned to one value.
+        assert!(items.contains(&0) && items.iter().any(|&n| n > 100));
+    }
+
+    #[test]
+    fn a_draw_outside_a_narrow_go_integer_is_folded_into_it() {
+        assert_eq!(super::fold_into(42, (0, 255)), 42);
+        assert_eq!(super::fold_into(-1, (0, 255)), 255);
+        assert_eq!(super::fold_into(256, (0, 255)), 0);
+        assert_eq!(super::fold_into(i64::MAX, (-128, 127)), -1);
+        assert_eq!(super::fold_into(i64::MIN, (0, i64::MAX)), 0);
+        assert_eq!(super::go_int_range("byte"), Some((0, 255)));
+        assert_eq!(super::go_int_range("int"), None);
     }
 
     #[test]
