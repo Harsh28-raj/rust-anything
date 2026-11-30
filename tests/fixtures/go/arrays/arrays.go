@@ -29,3 +29,8 @@ func Sum(b [8]byte) int {
 func Scale(a [2]float64, k float64) [2]float64 {
 	return [2]float64{a[0] * k, a[1] * k}
 }
+
+// Size counts the values.
+func Size(xs []float64) int {
+	return len(xs)
+}

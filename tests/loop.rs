@@ -1445,6 +1445,7 @@ fn go_fixed_size_arrays_bridge_record_and_diff() {
     std::fs::write(
         &inputs,
         "{\"fn\": \"Scale\", \"args\": [[{\"$num\": \"NaN\"}, 1.5], 2]}
+         {\"fn\": \"Size\", \"args\": [[{\"$num\": \"NaN\"}, 2.5]]}
 ",
     )
     .unwrap();
@@ -1498,6 +1499,10 @@ fn go_fixed_size_arrays_bridge_record_and_diff() {
             .replace(
                 "unimplemented!(\"port `Scale` from arrays/arrays.go\")",
                 "Ok(a.iter().map(|x| x * k).collect())",
+            )
+            .replace(
+                "unimplemented!(\"port `Size` from arrays/arrays.go\")",
+                "Ok(xs.len() as i64)",
             )
     };
     let diff_options = DiffOptions {

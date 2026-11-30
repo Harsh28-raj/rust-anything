@@ -415,22 +415,26 @@ fn structs(root: Node, source: &str) -> HashMap<String, String> {
 /// would pad or cut the list, so there it is refused.
 pub fn go_to_ts(t: &str, structs: &HashMap<String, String>) -> Result<String, String> {
     match crate::codegen_go::fixed_array(t) {
-        // encoding/json writes each `[]byte` item as a base64 string, not as the list of numbers
-        // the dialect's `int[][]` stands for.
-        Some((_, item))
-            if matches!(
-                item.strip_prefix("[]").map(str::trim),
-                Some("byte" | "uint8")
-            ) =>
-        {
-            Err(format!(
-                "`{}`: a fixed-size array of byte slices crosses as base64",
-                t.trim()
-            ))
-        }
+        // encoding/json writes each `[]byte` as a base64 string, at any depth, not as the list of
+        // numbers the dialect's `int[][]` stands for.
+        Some((_, item)) if holds_byte_slice(item) => Err(format!(
+            "`{}`: a fixed-size array of byte slices crosses as base64",
+            t.trim()
+        )),
         Some((_, item)) => nested_go_to_ts(item, structs).map(|i| list_of(&i)),
         None => nested_go_to_ts(t, structs),
     }
+}
+
+/// Whether `t` is a slice of bytes, or slices of them at any depth (`[]byte`, `[][]uint8`).
+fn holds_byte_slice(t: &str) -> bool {
+    let mut t = t.trim();
+    let mut slices = 0;
+    while let Some(rest) = t.strip_prefix("[]") {
+        t = rest.trim();
+        slices += 1;
+    }
+    slices > 0 && matches!(t, "byte" | "uint8")
 }
 
 /// `T[]`, with parentheses around a union or a spaced type.
@@ -1001,7 +1005,13 @@ mod tests {
         // The length has to be a number: a named constant is not read.
         assert!(go_to_ts("[N]int", &none).is_err());
         // encoding/json writes each `[]byte` item as base64, not as a list of numbers.
-        for bytes in ["[1][]byte", "[2][]uint8", "[2][] byte"] {
+        for bytes in [
+            "[1][]byte",
+            "[2][]uint8",
+            "[2][] byte",
+            "[1][][]byte",
+            "[1][][][]uint8",
+        ] {
             let reason = go_to_ts(bytes, &none).unwrap_err();
             assert!(
                 reason.contains("byte slices crosses as base64"),
@@ -1009,6 +1019,9 @@ mod tests {
             );
         }
         assert_eq!(go_to_ts("[2][]int", &none).unwrap(), "int[][]");
+        assert_eq!(go_to_ts("[2][][]int", &none).unwrap(), "int[][][]");
+        // A plain `[N]byte` is not a byte slice: its items cross as numbers.
+        assert_eq!(go_to_ts("[2]byte", &none).unwrap(), "int[]");
     }
 
     #[test]
