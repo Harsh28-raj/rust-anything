@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Go fixed-size array parameters and results (`[4]int`, `[32]byte`) are bridged as lists
+  (`Vec<T>`) instead of refused. The generated Go decodes only a list of exactly that length, so
+  a wrong-length argument or result is refused rather than padded or cut by `encoding/json`, and
+  `record` sends exactly that many items plus one list too long (#1103 by @Harsh28-raj, #1044).
+
 ## 5.1.0 (2026-11-30)
 
 - An interrupted `fuzz` round (Ctrl-C, a killed process) no longer leaves its cases in
