@@ -2253,6 +2253,36 @@ pub fn trap_args(
             continue;
         }
         let t = param_type(p);
+        if let (Some((n, _)), RType::Vec(item), Value::Array(items)) =
+            (fixed_array_param(p), &t, &base[i])
+            && items.len() == n
+        {
+            // Each trap of the item type in the first slot, the length kept...
+            let mut values: Vec<Value> = if n == 0 || item.contains_json() {
+                Vec::new()
+            } else {
+                trap_values(item)
+                    .into_iter()
+                    .map(|v| {
+                        let mut a = items.clone();
+                        a[0] = v;
+                        Value::Array(a)
+                    })
+                    .collect()
+            };
+            // ...and one list an item too long, which the driver refuses rather than cut.
+            let mut long = items.clone();
+            long.push(items.first().cloned().unwrap_or(json!(0)));
+            values.push(Value::Array(long));
+            for v in values {
+                if base[i] != v {
+                    let mut args = base.to_vec();
+                    args[i] = v;
+                    out.push(args);
+                }
+            }
+            continue;
+        }
         let structured = t.contains_json() && !matches!(t, RType::Json);
         let any = matches!(p.ts_type.trim(), "any" | "unknown" | "object" | "Object");
         if structured || (matches!(t, RType::Json) && !any) {
@@ -2271,6 +2301,13 @@ pub fn trap_args(
         }
     }
     out
+}
+
+/// The length and item type of a parameter whose native type is a Go fixed-size array (`[4]int`).
+fn fixed_array_param(p: &crate::ts::exports::Param) -> Option<(usize, &str)> {
+    p.native_type
+        .as_deref()
+        .and_then(crate::codegen_go::fixed_array)
 }
 
 /// Edge cases for C pointer parameters: buffers as hex text (`bytes`, `buffer`) or a size of
@@ -2434,6 +2471,24 @@ fn args_for(
             _ => {}
         }
         let t = param_type(p);
+        // A Go fixed-size array takes exactly its length of items; the wrong lengths are traps.
+        if let (Some((n, _)), RType::Vec(item)) = (fixed_array_param(p), &t) {
+            let item_ts = p.ts_type.strip_suffix("[]").unwrap_or(&p.ts_type);
+            let item_ts = item_ts.trim_start_matches('(').trim_end_matches(')');
+            args.push(Value::Array(
+                (0..n)
+                    .map(|_| {
+                        if item.contains_json() {
+                            shaped(&shape::parse(item_ts), types, rng, 0)
+                        } else {
+                            value(item, rng)
+                        }
+                    })
+                    .collect(),
+            ));
+            required = args.len();
+            continue;
+        }
         // Structured parameters: values that fit the TS type, and now and then a value
         // that does not, so error paths get recorded too.
         let structured = |rng: &mut Rng| {
@@ -3769,6 +3824,44 @@ writeFileSync(outPath, JSON.stringify(summary, null, 2))
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_go_fixed_size_array_gets_its_length_and_one_wrong_length_trap() {
+        let f = crate::ts::exports::ExportedFn {
+            name: "Rev".into(),
+            params: vec![crate::ts::exports::Param {
+                name: "a".into(),
+                ts_type: "int[]".into(),
+                native_type: Some("[4]int".into()),
+                ..Default::default()
+            }],
+            returns: "int[]".into(),
+            ..Default::default()
+        };
+        let cases = super::generate(&f, 50, &[]);
+        assert!(!cases.is_empty());
+        for case in &cases {
+            assert_eq!(case[0].as_array().map(Vec::len), Some(4), "{case}");
+        }
+        let base = cases[0].as_array().unwrap().clone();
+        let traps = super::trap_args(&f.params, &base, false);
+        let lengths: Vec<usize> = traps
+            .iter()
+            .map(|args| args[0].as_array().map_or(0, Vec::len))
+            .collect();
+        // Every integer trap in the first slot with the length kept, then one list too long.
+        assert_eq!(
+            lengths.iter().filter(|&&n| n == 5).count(),
+            1,
+            "{lengths:?}"
+        );
+        assert!(
+            lengths.iter().filter(|&&n| n == 4).count() >= 5,
+            "{lengths:?}"
+        );
+        assert!(lengths.iter().all(|&n| n == 4 || n == 5), "{lengths:?}");
+        assert!(traps.iter().any(|args| args[0][0] == i64::MAX));
+    }
+
     #[test]
     fn an_installed_library_is_dated_now_not_like_the_file_it_was_copied_from() {
         let dir = crate::app::temp_dir("install-dated").unwrap();

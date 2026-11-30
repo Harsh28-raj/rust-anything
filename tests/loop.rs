@@ -1392,6 +1392,115 @@ fn go_packages_bridge_record_and_diff() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `[4]int` and `[32]byte` cross like slices, and a list of another length is refused by the
+/// driver instead of padded or cut by encoding/json (#1044).
+#[test]
+fn go_fixed_size_arrays_bridge_record_and_diff() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/go");
+    let dir = std::env::temp_dir().join(format!("rust-anything-go-arrays-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "arrays/",
+        kind: None,
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let manifest = Manifest::load(&dir).unwrap();
+    assert!(manifest.js_only.is_empty(), "{:?}", manifest.js_only);
+    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    assert!(
+        port.contains("pub fn rev(a: Vec<i64>) -> Result<Vec<i64>, String>"),
+        "{port}"
+    );
+    assert!(
+        port.contains("pub fn digest(s: String) -> Result<Vec<i64>, String>"),
+        "{port}"
+    );
+    let wrapper = std::fs::read_to_string(dir.join("go/arrays.go")).unwrap();
+    assert!(
+        wrapper.contains("func Rev(raArg0 [4]int) [4]int {"),
+        "{wrapper}"
+    );
+    assert!(
+        wrapper.contains("func Digest(raArg0 string) [32]byte {"),
+        "{wrapper}"
+    );
+    if !common::have("go") {
+        return;
+    }
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 30,
+        inputs: None,
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert!(recorded.per_function["Rev"] > 10, "{recorded:?}");
+    // The list one item too long is not called with four of its items: the driver refuses it.
+    assert!(recorded.inapplicable > 0, "{recorded:?}");
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    for line in cases.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        if case["fn"] == "Rev" {
+            assert_eq!(case["args"][0].as_array().map(Vec::len), Some(4), "{line}");
+            assert_eq!(case["ok"].as_array().map(Vec::len), Some(4), "{line}");
+        } else if case["fn"] == "Digest" {
+            assert_eq!(case["ok"].as_array().map(Vec::len), Some(32), "{line}");
+        }
+    }
+    let ported = |rev: &str| {
+        port.replace("unimplemented!(\"port `Rev` from arrays/arrays.go\")", rev)
+            .replace(
+                "unimplemented!(\"port `Digest` from arrays/arrays.go\")",
+                "let mut d = [0u8; 32]; for (i, b) in s.bytes().enumerate() { d[i % 32] ^= b; \
+             let j = (i * 7 + 3) % 32; d[j] = d[j].wrapping_add(b); } \
+             Ok(d.iter().map(|&b| i64::from(b)).collect())",
+            )
+    };
+    let diff_options = DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        float_tolerance: None,
+        node_args: &[],
+    };
+    let good = ported("let mut a = a; a.reverse(); Ok(a)");
+    assert_ne!(good, port, "the port stubs were not found");
+    std::fs::write(dir.join("src/port.rs"), &good).unwrap();
+    harness::build(&dir).unwrap();
+    let diff = harness::diff(&diff_options).unwrap();
+    assert_eq!(diff.failed, 0, "{diff:?}");
+    assert_eq!(diff.passed, recorded.cases, "{diff:?}");
+    // A port that answers with five items is not cut to four on its way back.
+    std::fs::write(
+        dir.join("src/port.rs"),
+        ported("let mut a = a; a.reverse(); a.push(0); Ok(a)"),
+    )
+    .unwrap();
+    harness::build(&dir).unwrap();
+    let diff = harness::diff(&diff_options).unwrap();
+    assert_eq!(diff.failed, recorded.per_function["Rev"], "{diff:?}");
+    assert!(
+        diff.mismatches.iter().all(|m| m["fn"] == "Rev"
+            && m["actual"]["panic"]
+                .as_str()
+                .is_some_and(|p| p.contains("wrong length"))),
+        "{diff:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn ruby_modules_bridge_record_and_diff() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ruby");
